@@ -13,7 +13,9 @@ import jakarta.persistence.EntityNotFoundException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.annotation.Transactional;
@@ -22,6 +24,7 @@ import org.springframework.web.util.UriComponentsBuilder;
 import java.net.URI;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 
 @Slf4j
 @RequiredArgsConstructor
@@ -30,6 +33,8 @@ public class ShortLinkServiceImpl implements ShortLinkService {
 
     private final static int SHORT_CODE_LENGTH = 6;
     private final static int MAX_ATTEMPTS = 10;
+    private final static int MAX_PAGE_SIZE = 100;
+    private final static Set<String> SORTABLE_FIELDS = Set.of("clickCount", "createdAt");
 
     private final ShortLinkRepository shortLinkRepository;
     private final ShortLinkMapper shortLinkMapper;
@@ -77,11 +82,27 @@ public class ShortLinkServiceImpl implements ShortLinkService {
 
     @Override
     public List<ShortLinkResponseDto> listLinks(Pageable pageable) {
-        log.info("Listing short links, page request: {}", pageable);
+        Pageable safePageable = toSafePageable(pageable);
 
-        return shortLinkRepository.findAll(pageable).stream()
-                .map(shortLinkMapper::toResponse)
+        log.info("Listing short links, page request: {}", safePageable);
+
+        return shortLinkRepository.findAll(safePageable).stream()
+                .map(link -> shortLinkMapper.toResponse(link, buildShortUrl(link.getShortCode())))
                 .toList();
+    }
+
+    private Pageable toSafePageable(Pageable pageable) {
+        for (Sort.Order order : pageable.getSort()) {
+            if (!SORTABLE_FIELDS.contains(order.getProperty())) {
+                throw new IllegalArgumentException("Sort must be one of: clickCount, createdAt");
+            }
+        }
+
+        return PageRequest.of(
+                pageable.getPageNumber(),
+                Math.min(pageable.getPageSize(), MAX_PAGE_SIZE),
+                pageable.getSort().and(Sort.by("id"))
+        );
     }
 
     private ShortLinkResponseDto createWithCustomCode(String url, String customCode) {
