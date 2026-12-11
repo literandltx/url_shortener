@@ -60,6 +60,8 @@ public class ShortLinkServiceImpl implements ShortLinkService {
 
         shortLinkRepository.incrementClickCount(shortLink.getId());
 
+        log.info("Redirecting to: {}", shortLink.getOriginalUrl());
+
         return shortLink.getOriginalUrl();
     }
 
@@ -68,11 +70,15 @@ public class ShortLinkServiceImpl implements ShortLinkService {
         ShortLink shortLink = shortLinkRepository.findByShortCode(shortCode)
                 .orElseThrow(() -> new EntityNotFoundException("ShortLink with short code " + shortCode + " not found"));
 
+        log.info("Returning stats for short code {}", shortCode);
+
         return shortLinkMapper.toStatsResponse(shortLink);
     }
 
     @Override
     public List<ShortLinkResponseDto> listLinks(Pageable pageable) {
+        log.info("Listing short links, page request: {}", pageable);
+
         return shortLinkRepository.findAll(pageable).stream()
                 .map(shortLinkMapper::toResponse)
                 .toList();
@@ -80,7 +86,11 @@ public class ShortLinkServiceImpl implements ShortLinkService {
 
     private ShortLinkResponseDto createWithCustomCode(String url, String customCode) {
         try {
-            return save(url, customCode);
+            ShortLinkResponseDto saved = save(url, customCode);
+
+            log.info("Created short link with custom code {}", customCode);
+
+            return saved;
         } catch (DataIntegrityViolationException ex) {
             if (shortLinkRepository.existsByShortCode(customCode)) {
                 throw new ShortCodeAlreadyExistsException(customCode);
@@ -96,7 +106,11 @@ public class ShortLinkServiceImpl implements ShortLinkService {
             String candidate = Base62Generator.generate(SHORT_CODE_LENGTH);
 
             try {
-                return save(url, candidate);
+                ShortLinkResponseDto saved = save(url, candidate);
+
+                log.info("Created short link with code {}", candidate);
+
+                return saved;
             } catch (DataIntegrityViolationException ex) {
                 log.warn("Failed to save short code {} (attempt {})", candidate, attempt);
                 lastFailure = ex;
