@@ -1,0 +1,149 @@
+package com.literandltx.server.service;
+
+import com.literandltx.server.dto.CreateRequestDto;
+import com.literandltx.server.dto.ShortLinkResponseDto;
+import com.literandltx.server.dto.StatsResponseDto;
+import com.literandltx.server.mapper.ShortLinkMapper;
+import com.literandltx.server.model.ShortLink;
+import com.literandltx.server.repository.ShortLinkRepository;
+import com.literandltx.server.util.Base62Generator;
+import jakarta.persistence.EntityNotFoundException;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.Pageable;
+import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.util.UriComponentsBuilder;
+
+import java.net.URI;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+
+@Slf4j
+@RequiredArgsConstructor
+@Service
+public class ShortLinkServiceImpl implements ShortLinkService {
+
+    private final static int SHORT_CODE_LENGTH = 6;
+    private final static int MAX_ATTEMPTS = 10;
+
+    private final ShortLinkRepository shortLinkRepository;
+    private final ShortLinkMapper shortLinkMapper;
+
+    @Value("${app.base-url:http://localhost:8080}")
+    private String baseUrl;
+
+    @Override
+    public ShortLinkResponseDto create(CreateRequestDto requestDto) {
+        String customCode = requestDto.getCustomCode();
+
+        if (customCode != null) {
+            if (shortLinkRepository.existsByShortCode(customCode)) {
+                throw new RuntimeException("Short code already exists: " + customCode);
+            }
+            return saveWithCustomCode(requestDto.getUrl(), customCode);
+        }
+
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            String shortCodeCandidate = Base62Generator.generate(SHORT_CODE_LENGTH);
+
+            if (shortLinkRepository.existsByShortCode(shortCodeCandidate)) {
+                continue;
+            }
+
+            try {
+                return saveWithCustomCode(requestDto.getUrl(), shortCodeCandidate);
+            } catch (DataIntegrityViolationException ex) {
+                if (attempt == MAX_ATTEMPTS) {
+                    throw new RuntimeException("Failed to generate unique short code after " + MAX_ATTEMPTS + " attempts", ex);
+                }
+            }
+        }
+
+        throw new RuntimeException("Failed to generate unique short code");
+    }
+
+    @Override
+    @Transactional
+    public String redirect(String shortCode) {
+        ShortLink shortLink = shortLinkRepository.findByShortCode(shortCode)
+                .orElseThrow(() -> new EntityNotFoundException("ShortLink with short code " + shortCode + " not found"));
+
+        if (shortLink.getExpiresAt() != null && Instant.now().isAfter(shortLink.getExpiresAt())) {
+            throw new IllegalStateException("ShortLink " + shortCode + " has expired");
+        }
+
+        shortLinkRepository.incrementClickCount(shortLink.getId());
+
+        return shortLink.getOriginalUrl();
+    }
+
+    @Override
+    public StatsResponseDto stats(String shortCode) {
+        ShortLink shortLink = shortLinkRepository.findByShortCode(shortCode)
+                .orElseThrow(() -> new EntityNotFoundException("ShortLink with short code " + shortCode + " not found"));
+
+        return shortLinkMapper.toStatsResponse(shortLink);
+    }
+
+    @Override
+    public List<ShortLinkResponseDto> listLinks(Pageable pageable) {
+        return shortLinkRepository.findAll(pageable).stream()
+                .map(shortLinkMapper::toResponse)
+                .toList();
+    }
+
+    private ShortLinkResponseDto saveWithCustomCode(String url, String shortCode) {
+        String shortUrl = buildShortUrl(shortCode);
+        String originalUrl = validateAndNormalizeUrl(url);
+
+        ShortLink shortLink = new ShortLink();
+
+        shortLink.setOriginalUrl(originalUrl);
+        shortLink.setShortCode(shortCode);
+        shortLink.setClickCount(0L);
+
+        ShortLink saved = shortLinkRepository.saveAndFlush(shortLink);
+
+        return shortLinkMapper.toResponse(saved, shortUrl);
+    }
+
+    private String validateAndNormalizeUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            throw new IllegalArgumentException("URL must not be blank");
+        }
+
+        String trimmed = rawUrl.trim();
+        if (trimmed.length() > 2048) {
+            throw new IllegalArgumentException("URL must not exceed 2048 characters");
+        }
+
+        URI uri;
+        try {
+            uri = URI.create(trimmed);
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Invalid URL format", ex);
+        }
+
+        String scheme = uri.getScheme();
+        if (!uri.isAbsolute() || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+            throw new IllegalArgumentException("URL must use http or https protocol");
+        }
+
+        if (uri.getHost() == null || uri.getHost().isBlank()) {
+            throw new IllegalArgumentException("URL must include a valid host");
+        }
+
+        return trimmed;
+    }
+
+    private String buildShortUrl(String shortCode) {
+        return UriComponentsBuilder.fromUriString(baseUrl)
+                .pathSegment(shortCode)
+                .toUriString();
+    }
+
+}
