@@ -3,6 +3,8 @@ package com.literandltx.server.service;
 import com.literandltx.server.dto.CreateRequestDto;
 import com.literandltx.server.dto.ShortLinkResponseDto;
 import com.literandltx.server.dto.StatsResponseDto;
+import com.literandltx.server.exception.custom.ShortCodeAlreadyExistsException;
+import com.literandltx.server.exception.custom.ShortLinkExpiredException;
 import com.literandltx.server.mapper.ShortLinkMapper;
 import com.literandltx.server.model.ShortLink;
 import com.literandltx.server.repository.ShortLinkRepository;
@@ -20,7 +22,6 @@ import org.springframework.web.util.UriComponentsBuilder;
 import java.net.URI;
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
 
 @Slf4j
 @RequiredArgsConstructor
@@ -41,29 +42,10 @@ public class ShortLinkServiceImpl implements ShortLinkService {
         String customCode = requestDto.getCustomCode();
 
         if (customCode != null) {
-            if (shortLinkRepository.existsByShortCode(customCode)) {
-                throw new RuntimeException("Short code already exists: " + customCode);
-            }
-            return saveWithCustomCode(requestDto.getUrl(), customCode);
+            return createWithCustomCode(requestDto.getUrl(), customCode);
         }
 
-        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            String shortCodeCandidate = Base62Generator.generate(SHORT_CODE_LENGTH);
-
-            if (shortLinkRepository.existsByShortCode(shortCodeCandidate)) {
-                continue;
-            }
-
-            try {
-                return saveWithCustomCode(requestDto.getUrl(), shortCodeCandidate);
-            } catch (DataIntegrityViolationException ex) {
-                if (attempt == MAX_ATTEMPTS) {
-                    throw new RuntimeException("Failed to generate unique short code after " + MAX_ATTEMPTS + " attempts", ex);
-                }
-            }
-        }
-
-        throw new RuntimeException("Failed to generate unique short code");
+        return createWithRandomCode(requestDto.getUrl());
     }
 
     @Override
@@ -73,7 +55,7 @@ public class ShortLinkServiceImpl implements ShortLinkService {
                 .orElseThrow(() -> new EntityNotFoundException("ShortLink with short code " + shortCode + " not found"));
 
         if (shortLink.getExpiresAt() != null && Instant.now().isAfter(shortLink.getExpiresAt())) {
-            throw new IllegalStateException("ShortLink " + shortCode + " has expired");
+            throw new ShortLinkExpiredException(shortCode);
         }
 
         shortLinkRepository.incrementClickCount(shortLink.getId());
@@ -96,19 +78,44 @@ public class ShortLinkServiceImpl implements ShortLinkService {
                 .toList();
     }
 
-    private ShortLinkResponseDto saveWithCustomCode(String url, String shortCode) {
-        String shortUrl = buildShortUrl(shortCode);
-        String originalUrl = validateAndNormalizeUrl(url);
+    private ShortLinkResponseDto createWithCustomCode(String url, String customCode) {
+        try {
+            return save(url, customCode);
+        } catch (DataIntegrityViolationException ex) {
+            if (shortLinkRepository.existsByShortCode(customCode)) {
+                throw new ShortCodeAlreadyExistsException(customCode);
+            }
+            throw ex;
+        }
+    }
 
+    private ShortLinkResponseDto createWithRandomCode(String url) {
+        DataIntegrityViolationException lastFailure = null;
+
+        for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            String candidate = Base62Generator.generate(SHORT_CODE_LENGTH);
+
+            try {
+                return save(url, candidate);
+            } catch (DataIntegrityViolationException ex) {
+                log.warn("Failed to save short code {} (attempt {})", candidate, attempt);
+                lastFailure = ex;
+            }
+        }
+
+        throw new RuntimeException("Failed to generate unique short code after " + MAX_ATTEMPTS + " attempts", lastFailure);
+    }
+
+    private ShortLinkResponseDto save(String url, String shortCode) {
         ShortLink shortLink = new ShortLink();
 
-        shortLink.setOriginalUrl(originalUrl);
+        shortLink.setOriginalUrl(validateAndNormalizeUrl(url));
         shortLink.setShortCode(shortCode);
         shortLink.setClickCount(0L);
 
         ShortLink saved = shortLinkRepository.saveAndFlush(shortLink);
 
-        return shortLinkMapper.toResponse(saved, shortUrl);
+        return shortLinkMapper.toResponse(saved, buildShortUrl(shortCode));
     }
 
     private String validateAndNormalizeUrl(String rawUrl) {
